@@ -35,48 +35,49 @@ class PaperResearchApplication:
         reranker=None,
         vector_store=None,
     ) -> None:
-        self.settings = settings or load_settings()
-        self.repository = SQLiteRepository(self.settings.paths.database_path)
-        self.embedding = embedding or create_embedding(self.settings, offline=offline)
-        self.llm = llm or create_llm(self.settings, offline=offline)
+        self.settings = settings or load_settings() # 加载配置
+        self.repository = SQLiteRepository(self.settings.paths.database_path) # 创建数据库仓库
+        self.embedding = embedding or create_embedding(self.settings, offline=offline) # 创建嵌入模型
+        self.llm = llm or create_llm(self.settings, offline=offline) # 创建LLM模型
         self.reranker = reranker or create_reranker(self.settings, offline=offline)
         self.vector_store = vector_store or create_vector_store(
             self.settings.vector_store.backend,
             self.settings.paths.chroma_dir,
             self.settings.vector_store.collection,
-        )
+        ) # 创建向量存储
         if self.settings.vector_store.backend == "memory":
-            self.lexical_index = LexicalIndex()
-            self.media_vector_index = InMemoryMediaVectorIndex()
+            self.lexical_index = LexicalIndex() # 创建词汇索引
+            self.media_vector_index = InMemoryMediaVectorIndex() # 创建媒体向量索引
         else:
-            self.lexical_index = TantivySearchIndex(self.settings.paths.indexes_dir / "tantivy")
+            self.lexical_index = TantivySearchIndex(self.settings.paths.indexes_dir / "tantivy") # 创建Tantivy搜索索引
             self.media_vector_index = ChromaMediaVectorIndex(
                 self.settings.paths.chroma_dir, "paper_media_assets"
-            )
-        self._hydrate_lexical_index()
+            ) # 创建Chroma媒体向量索引
+        self._hydrate_lexical_index() # 加载词汇索引
         self.documents = DocumentService(
             self.settings, self.repository, PyMuPDFParser(self.settings.paths.assets_dir),
             ParentChildChunker(self.settings.chunking), self.embedding, self.vector_store,
-            self.lexical_index, self.media_vector_index,
-        )
+            self.lexical_index, self.media_vector_index, reranker=self.reranker,
+        ) # 创建文档服务
         self.retriever = HybridRetriever(
             self.settings.retrieval, self.repository, self.embedding, self.vector_store,
             self.lexical_index, reranker=self.reranker,
             media_vector_index=self.media_vector_index,
-        )
-        self.answers = AnswerService(self.llm)
-        self.memory = MemoryService(self.repository, self.embedding)
-        self.context_compressor = ContextCompressor(self.settings.context)
-        self.tracer = RunTracer(self.settings.paths.indexes_dir / "runs.jsonl")
-        self.tools = ResearchTools(self.repository, self.retriever, self.memory)
+        ) # 创建检索器
+        self.answers = AnswerService(self.llm) # 创建回答服务
+        self.memory = MemoryService(self.repository, self.embedding) # 创建记忆服务
+        self.context_compressor = ContextCompressor(self.settings.context) # 创建上下文压缩器
+        self.tracer = RunTracer(self.settings.paths.indexes_dir / "runs.jsonl") # 创建运行跟踪器
+        self.tools = ResearchTools(self.repository, self.retriever, self.memory) # 创建工具
         self.workflow = ResearchWorkflow(
             self.settings.agent, self.retriever, self.answers,
             self.settings.paths.database_path.with_name("checkpoints.sqlite3"),
+            tools=self.tools,
             memory_service=self.memory,
             context_compressor=self.context_compressor,
             repository=self.repository,
             tracer=self.tracer,
-        )
+        ) # 创建工作流
 
     def _hydrate_lexical_index(self) -> None:
         for document in self.repository.list_documents():
@@ -107,6 +108,7 @@ class PaperResearchApplication:
             "llm_provider": type(self.llm).__name__,
             "embedding_provider": type(self.embedding).__name__,
             "reranker_provider": type(self.reranker).__name__ if self.reranker else None,
+            "reranker_loaded": getattr(self.reranker, "loaded", False),
         }
 
     def close(self) -> None:

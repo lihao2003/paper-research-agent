@@ -1,12 +1,14 @@
-"""OpenAI-compatible LLM and BGE-M3 embedding providers."""
+"""LangChain-backed OpenAI-compatible LLM and BGE-M3 embedding providers."""
 
 from __future__ import annotations
 
 import base64
+import mimetypes
 from pathlib import Path
 from typing import TypeVar
 
-import httpx
+from langchain_core.messages import HumanMessage
+from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
 from paper_research_agent.errors import ConfigurationError, StructuredOutputError
@@ -33,6 +35,16 @@ class OpenAICompatibleLLM:
         self.timeout = timeout
         self.supports_vision = supports_vision
         self.enable_thinking = enable_thinking
+        model_options: dict[str, object] = {
+            "model": model,
+            "base_url": self.base_url,
+            "api_key": api_key,
+            "timeout": timeout,
+        }
+        if enable_thinking:
+            # OpenAI-compatible vendors commonly expose thinking as an extra body field.
+            model_options["extra_body"] = {"enable_thinking": True}
+        self.chat_model = ChatOpenAI(**model_options)
 
     def generate(self, prompt: str, *, images: list[Path] | None = None) -> str:
         content: str | list[dict[str, object]] = prompt
@@ -42,36 +54,28 @@ class OpenAICompatibleLLM:
             blocks: list[dict[str, object]] = [{"type": "text", "text": prompt}]
             for image in images:
                 encoded = base64.b64encode(image.read_bytes()).decode("ascii")
+                media_type = mimetypes.guess_type(image.name)[0] or "image/png"
                 blocks.append({
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/png;base64,{encoded}"},
+                    "image_url": {"url": f"data:{media_type};base64,{encoded}"},
                 })
             content = blocks
-        payload: dict[str, object] = {
-            "model": self.model,
-            "messages": [{"role": "user", "content": content}],
-        }
-        if self.enable_thinking:
-            # The OpenAI SDK's ``extra_body`` merges this vendor option into the
-            # top-level JSON request.  This provider sends HTTP directly.
-            payload["enable_thinking"] = True
-        response = httpx.post(
-            f"{self.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json=payload,
-            timeout=self.timeout,
-        )
-        response.raise_for_status()
-        return str(response.json()["choices"][0]["message"]["content"])
+        response = self.chat_model.invoke([HumanMessage(content=content)])
+        return response.text
 
     def generate_structured(self, prompt: str, schema: type[T]) -> T:
-        instruction = (
-            f"\nReturn only JSON matching this schema:\n{schema.model_json_schema()}"
-        )
         try:
-            return schema.model_validate_json(self.generate(prompt + instruction))
+            runnable = self.chat_model.with_structured_output(schema, method="function_calling")
+            result = runnable.invoke(prompt)
+            return result if isinstance(result, schema) else schema.model_validate(result)
         except Exception as exc:
-            raise StructuredOutputError(f"Invalid structured LLM output: {exc}") from exc
+            instruction = f"\nReturn only JSON matching this schema:\n{schema.model_json_schema()}"
+            try:
+                return schema.model_validate_json(self.generate(prompt + instruction))
+            except Exception as fallback_exc:
+                raise StructuredOutputError(
+                    f"Invalid structured LLM output: {fallback_exc}"
+                ) from exc
 
 
 class BgeM3Embedding:

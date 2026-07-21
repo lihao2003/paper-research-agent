@@ -29,11 +29,13 @@ reranker:
   max_length: 512
 agent:
   max_agent_steps: 8
+  max_tool_rounds: 4
   max_retrieval_retries: 2
   max_replans: 2
   tool_timeout: 30
   llm_timeout: 60
   total_task_timeout: 180
+  enable_tool_calling: true
 context:
   max_context_tokens: 12000
   reserved_answer_tokens: 2500

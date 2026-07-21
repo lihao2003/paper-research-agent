@@ -8,7 +8,7 @@ from paper_research_agent.config import RetrievalConfig
 from paper_research_agent.domain.models import RetrievalHit
 from paper_research_agent.infrastructure.search import TantivySearchIndex
 from paper_research_agent.rag.fusion import reciprocal_rank_fusion
-from paper_research_agent.rag.reranking import BgeReranker
+from paper_research_agent.rag.reranking import BgeReranker, LazyBgeReranker
 from paper_research_agent.rag.retrieval import HybridRetriever
 
 
@@ -57,6 +57,30 @@ def test_bge_reranker_scores_sorts_and_preserves_rrf_score() -> None:
     assert [item.score for item in reranked] == [0.9, 0.5]
     assert all(item.metadata["rrf_score"] == 99 for item in reranked)
     assert all(item.source.endswith("+reranker") for item in reranked)
+
+
+def test_lazy_reranker_loads_on_first_use_and_can_be_unloaded() -> None:
+    created = []
+
+    class Delegate:
+        def rerank(self, query, hits, top_k):
+            return hits[:top_k]
+
+    def create_delegate():
+        delegate = Delegate()
+        created.append(delegate)
+        return delegate
+
+    reranker = LazyBgeReranker(factory=create_delegate)
+    hits = [hit("a", "d1", 1, "dense")]
+
+    assert reranker.loaded is False
+    assert reranker.rerank("question", hits, 1) == hits
+    assert reranker.loaded is True
+    assert len(created) == 1
+    assert reranker.unload() is True
+    assert reranker.loaded is False
+    assert reranker.unload() is False
 
 
 def test_hybrid_retriever_reranks_larger_fusion_candidate_pool() -> None:

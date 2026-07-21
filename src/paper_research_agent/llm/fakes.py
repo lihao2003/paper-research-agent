@@ -36,6 +36,7 @@ class FakeEmbedding:
 
 class FakeLLM:
     supports_vision = False
+    chat_model = None
 
     def __init__(self, response: str | None = None) -> None:
         self.response = response
@@ -53,4 +54,3 @@ class FakeLLM:
     def generate_structured(self, prompt: str, schema: type[T]) -> T:
         self.calls.append(prompt)
         return schema.model_validate_json(self.generate(prompt))
-

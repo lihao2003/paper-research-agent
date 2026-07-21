@@ -12,6 +12,10 @@ chunking:
   parent_max_length: 5000
   context_expansion: 1
 
+embedding:
+  model: BAAI/bge-m3
+  device: cuda
+
 retrieval:
   paper_top_k: 10
   dense_top_k: 12
@@ -33,11 +37,13 @@ reranker:
 
 agent:
   max_agent_steps: 8
+  max_tool_rounds: 4
   max_retrieval_retries: 2
   max_replans: 2
   tool_timeout: 30
   llm_timeout: 60
   total_task_timeout: 180
+  enable_tool_calling: true
 
 context:
   max_context_tokens: 12000

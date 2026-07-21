@@ -25,6 +25,34 @@ def test_same_pdf_uploaded_twice_is_not_duplicated(application, tmp_path: Path) 
     assert application.vector_store.count() == first.child_chunk_count
 
 
+def test_ingestion_reports_stages_and_releases_reranker(application, tmp_path: Path) -> None:
+    class LoadedReranker:
+        def __init__(self) -> None:
+            self.unload_count = 0
+
+        def unload(self) -> bool:
+            self.unload_count += 1
+            return True
+
+    reranker = LoadedReranker()
+    application.documents.reranker = reranker
+    progress = []
+
+    result = application.documents.add_document(
+        make_pdf(tmp_path / "progress.pdf", "Progress Paper", "observable ingestion"),
+        progress_callback=lambda stage, percent: progress.append((stage, percent)),
+    )
+
+    assert [stage for stage, _ in progress] == [
+        "parsing", "chunking", "embedding", "indexing", "verifying", "completed"
+    ]
+    assert [percent for _, percent in progress] == [10, 35, 55, 75, 95, 100]
+    assert reranker.unload_count == 1
+
+    application.documents.reindex_document(result.document.document_id)
+    assert reranker.unload_count == 2
+
+
 def test_interrupted_ingestion_can_be_retried_safely(application, tmp_path: Path) -> None:
     pdf = make_pdf(tmp_path / "interrupted.pdf", "Interrupted Paper", "retryable ingestion")
     working_parser = application.documents.parser
@@ -73,6 +101,50 @@ def test_corrupted_vector_delete_rebuilds_from_active_sqlite(application, tmp_pa
     assert corrupted.reset_count == 1
     assert corrupted.count() == len(active_chunks)
     assert corrupted.get_by_ids([chunk.chunk_id for chunk in active_chunks])
+
+
+def test_hnsw_compaction_failure_rebuilds_and_retries_upsert(
+    application, tmp_path: Path
+) -> None:
+    active = application.documents.add_document(
+        make_pdf(tmp_path / "active-before-corruption.pdf", "Active", "preserved chunks")
+    )
+
+    class CorruptOnceUpsertStore(InMemoryVectorStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.corrupted = True
+            self.reset_count = 0
+
+        def upsert_chunks(self, chunks, embeddings) -> None:
+            if self.corrupted:
+                self.corrupted = False
+                raise RuntimeError(
+                    "Error in compaction: Error constructing hnsw segment reader: "
+                    "Error loading hnsw index"
+                )
+            super().upsert_chunks(chunks, embeddings)
+
+        def reset_collection(self) -> None:
+            self.reset_count += 1
+            super().reset_collection()
+
+    recovered = CorruptOnceUpsertStore()
+    application.documents.vector_store = recovered
+    progress = []
+    imported = application.documents.add_document(
+        make_pdf(tmp_path / "after-corruption.pdf", "Recovered", "new chunks"),
+        progress_callback=lambda stage, percent: progress.append((stage, percent)),
+    )
+
+    expected_ids = [active.document.document_id, imported.document.document_id]
+    expected_chunks = application.repository.get_children(expected_ids)
+    assert recovered.reset_count == 1
+    assert recovered.count() == len(expected_chunks)
+    assert len(recovered.get_by_ids([chunk.chunk_id for chunk in expected_chunks])) == len(
+        expected_chunks
+    )
+    assert ("repairing_index", 80) in progress
 
 
 def test_long_section_figure_reference_linking_is_linear() -> None:
