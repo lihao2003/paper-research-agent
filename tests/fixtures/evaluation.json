@@ -1,0 +1,15 @@
+[
+  {
+    "sample_id": "format-example",
+    "question": "What method does the paper use?",
+    "intent": "single_paper_qa",
+    "target_document_ids": [],
+    "gold_document_ids": [],
+    "gold_chunk_ids": [],
+    "gold_evidence": [],
+    "reference_answer": null,
+    "expected_citations": [],
+    "required_comparison_dimensions": [],
+    "requires_visual_evidence": false
+  }
+]

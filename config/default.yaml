@@ -1,0 +1,49 @@
+paths:
+  data_dir: data
+  papers_dir: data/papers
+  assets_dir: data/assets
+  indexes_dir: data/indexes
+  chroma_dir: data/chroma
+  database_path: data/database/paper_agent.sqlite3
+chunking:
+  child_size: 700
+  child_overlap: 100
+  parent_max_length: 5000
+  context_expansion: 1
+retrieval:
+  paper_top_k: 10
+  dense_top_k: 12
+  bm25_top_k: 12
+  final_top_k: 8
+  reranker_candidate_top_k: 30
+  rrf_k: 60
+  enable_reranker: true
+  enable_query_rewrite: false
+  enable_hyde: false
+  enable_parent_expansion: true
+  per_document_quota: 4
+reranker:
+  model: BAAI/bge-reranker-v2-m3
+  device: cpu
+  batch_size: 4
+  max_length: 512
+agent:
+  max_agent_steps: 8
+  max_retrieval_retries: 2
+  max_replans: 2
+  tool_timeout: 30
+  llm_timeout: 60
+  total_task_timeout: 180
+context:
+  max_context_tokens: 12000
+  reserved_answer_tokens: 2500
+  recent_message_count: 8
+  evidence_token_budget: 6500
+  memory_token_budget: 1200
+  plan_token_budget: 1200
+vector_store:
+  backend: chroma
+  collection: paper_chunks
+llm:
+  provider: openai_compatible
+  supports_vision: false
