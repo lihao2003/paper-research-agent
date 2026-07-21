@@ -49,11 +49,13 @@ class RerankerConfig(BaseModel):
 
 class AgentConfig(BaseModel):
     max_agent_steps: int = Field(8, ge=1)
+    max_tool_rounds: int = Field(4, ge=1)
     max_retrieval_retries: int = Field(2, ge=0)
     max_replans: int = Field(2, ge=0)
     tool_timeout: float = 30
     llm_timeout: float = 60
     total_task_timeout: float = 180
+    enable_tool_calling: bool = True
 
 
 class ContextConfig(BaseModel):
@@ -123,10 +125,13 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     llm["model"] = os.getenv("LLM_MODEL", llm.get("model", "gpt-4.1-mini"))
     llm["base_url"] = os.getenv("LLM_BASE_URL", llm.get("base_url", "https://api.openai.com/v1"))
     llm["api_key"] = os.getenv("LLM_API_KEY", "")
-    raw["embedding"] = {
-        "model": os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3"),
-        "device": os.getenv("EMBEDDING_DEVICE", "cpu"),
-    }
+    embedding = raw.setdefault("embedding", {})
+    embedding["model"] = os.getenv(
+        "EMBEDDING_MODEL", embedding.get("model", "BAAI/bge-m3")
+    )
+    embedding["device"] = os.getenv(
+        "EMBEDDING_DEVICE", embedding.get("device", "cpu")
+    )
     reranker = raw.setdefault("reranker", {})
     reranker["model"] = os.getenv(
         "RERANKER_MODEL", reranker.get("model", "BAAI/bge-reranker-v2-m3")

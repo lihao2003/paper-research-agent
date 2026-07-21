@@ -6,6 +6,7 @@ import hashlib
 import re
 import shutil
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -31,6 +32,9 @@ class IngestionResult(BaseModel):
     asset_count: int = 0
 
 
+IngestionProgressCallback = Callable[[str, int], None]
+
+
 class DocumentService:
     def __init__(
         self,
@@ -42,6 +46,7 @@ class DocumentService:
         vector_store,
         lexical_index: LexicalIndex,
         media_vector_index=None,
+        reranker=None,
     ) -> None:
         self.settings = settings
         self.repository = repository
@@ -51,6 +56,7 @@ class DocumentService:
         self.vector_store = vector_store
         self.lexical_index = lexical_index
         self.media_vector_index = media_vector_index
+        self.reranker = reranker
 
     @staticmethod
     def _hash_file(path: Path) -> str:
@@ -60,13 +66,22 @@ class DocumentService:
                 digest.update(block)
         return digest.hexdigest()
 
-    def add_document(self, source_path: Path) -> IngestionResult:
+    def add_document(
+        self,
+        source_path: Path,
+        *,
+        progress_callback: IngestionProgressCallback | None = None,
+    ) -> IngestionResult:
         source_path = source_path.resolve()
         if not source_path.is_file() or source_path.suffix.lower() != ".pdf":
             raise ValueError(f"Expected an existing PDF file: {source_path}")
+        # Even duplicate checks should not keep the reranker on the GPU while
+        # the user is in the ingestion workflow.
+        self._release_reranker()
         content_hash = self._hash_file(source_path)
         existing = self.repository.find_by_hash(content_hash)
         if existing and existing.ingestion_status == IngestionStatus.ACTIVE:
+            self._report_progress(progress_callback, "completed", 100)
             return IngestionResult(document=existing, duplicate=True)
         if existing:
             # A killed process may leave PROCESSING/FAILED metadata and partial indexes.
@@ -82,6 +97,7 @@ class DocumentService:
         stored_pdf = self.settings.paths.papers_dir / f"{document_id}.pdf"
         try:
             shutil.copy2(source_path, stored_pdf)
+            self._report_progress(progress_callback, "parsing", 10)
             parsed = self.parser.parse(stored_pdf, document_id)
             normalized_hash = hashlib.sha256(parsed.normalized_text.encode("utf-8")).hexdigest()
             near_duplicates = [
@@ -98,28 +114,47 @@ class DocumentService:
                 "ingestion_status": IngestionStatus.ACTIVE,
                 "updated_at": datetime.now(UTC),
             })
+            self._report_progress(progress_callback, "chunking", 35)
             parents, children = self.chunker.chunk(parsed.sections)
             self._associate_assets(parsed.assets, children)
+
+            self._report_progress(progress_callback, "embedding", 55)
             embeddings = self.embedding.embed_documents([chunk.text for chunk in children])
-            self.vector_store.upsert_chunks(children, embeddings)
+            asset_representations = self._asset_representations(
+                document, parsed.sections, parsed.assets
+            )
+            asset_embeddings = (
+                self.embedding.embed_documents(asset_representations)
+                if self.media_vector_index and asset_representations
+                else []
+            )
+
+            self._report_progress(progress_callback, "indexing", 75)
+            self._upsert_chunk_vectors_safely(
+                children,
+                embeddings,
+                document_id,
+                progress_callback,
+            )
             self.lexical_index.index_paper(document, parsed.sections)
             self.lexical_index.index_chunks(children)
-            for asset in parsed.assets:
-                section = next((item for item in parsed.sections if item.section_id == asset.section_id), None)
-                representation = "\n".join([
-                    document.title, section.title if section else "", asset.label, asset.caption,
-                    *asset.referenced_by_text,
-                ])
+            for asset, representation in zip(
+                parsed.assets, asset_representations, strict=True
+            ):
                 self.lexical_index.index_asset(asset.asset_id, document_id, representation)
-                if self.media_vector_index:
-                    self.media_vector_index.upsert(
-                        asset.asset_id, document_id, representation,
-                        self.embedding.embed_query(representation),
-                    )
+            self._upsert_media_vectors_safely(
+                document_id,
+                parsed.assets,
+                asset_representations,
+                asset_embeddings,
+                progress_callback,
+            )
             self.repository.replace_document_content(
                 document, parsed.sections, parents, children, parsed.assets
             )
+            self._report_progress(progress_callback, "verifying", 95)
             self._verify(document_id, len(children))
+            self._report_progress(progress_callback, "completed", 100)
             return IngestionResult(
                 document=document, near_duplicate_document_ids=near_duplicates,
                 section_count=len(parsed.sections), parent_chunk_count=len(parents),
@@ -131,6 +166,94 @@ class DocumentService:
         except Exception:
             self._mark_ingestion_failed(document_id)
             raise
+
+    @staticmethod
+    def _report_progress(
+        callback: IngestionProgressCallback | None, stage: str, percent: int
+    ) -> None:
+        if callback is not None:
+            callback(stage, percent)
+
+    def _release_reranker(self) -> None:
+        unload = getattr(self.reranker, "unload", None)
+        if callable(unload):
+            unload()
+
+    @staticmethod
+    def _is_recoverable_vector_error(error: Exception) -> bool:
+        messages: list[str] = []
+        current: BaseException | None = error
+        visited: set[int] = set()
+        while current is not None and id(current) not in visited:
+            visited.add(id(current))
+            messages.append(str(current).lower())
+            current = current.__cause__ or current.__context__
+        message = " ".join(messages)
+        return "error in compaction" in message or (
+            "hnsw" in message
+            and any(
+                marker in message
+                for marker in ("segment reader", "loading hnsw index", "corrupt")
+            )
+        )
+
+    def _upsert_chunk_vectors_safely(
+        self,
+        chunks,
+        embeddings: list[list[float]],
+        document_id: str,
+        progress_callback: IngestionProgressCallback | None,
+    ) -> None:
+        try:
+            self.vector_store.upsert_chunks(chunks, embeddings)
+        except Exception as error:
+            if not self._is_recoverable_vector_error(error):
+                raise
+            self._report_progress(progress_callback, "repairing_index", 80)
+            self._rebuild_chunk_vectors(exclude_document_id=document_id)
+            self.vector_store.upsert_chunks(chunks, embeddings)
+
+    def _upsert_media_vectors_safely(
+        self,
+        document_id: str,
+        assets,
+        representations: list[str],
+        embeddings: list[list[float]],
+        progress_callback: IngestionProgressCallback | None,
+    ) -> None:
+        if not self.media_vector_index or not assets:
+            return
+
+        def upsert_all() -> None:
+            for asset, representation, embedding in zip(
+                assets, representations, embeddings, strict=True
+            ):
+                self.media_vector_index.upsert(
+                    asset.asset_id, document_id, representation, embedding
+                )
+
+        try:
+            upsert_all()
+        except Exception as error:
+            if not self._is_recoverable_vector_error(error):
+                raise
+            self._report_progress(progress_callback, "repairing_index", 85)
+            self._rebuild_media_vectors(exclude_document_id=document_id)
+            upsert_all()
+
+    @staticmethod
+    def _asset_representations(document, sections, assets) -> list[str]:
+        section_titles = {section.section_id: section.title for section in sections}
+        return [
+            "\n".join([
+                document.title,
+                section_titles.get(asset.section_id, asset.section_path),
+                asset.label,
+                asset.caption,
+                *asset.referenced_by_text,
+            ])
+            for asset in assets
+        ]
 
     def _mark_ingestion_failed(self, document_id: str) -> None:
         self.repository.update_status(document_id, IngestionStatus.FAILED)
@@ -233,30 +356,40 @@ class DocumentService:
         return self.repository.get_document(document_id, include_deleted=True).ingestion_status
 
     def reindex_document(self, document_id: str) -> IngestionResult:
+        self._release_reranker()
         document = self.repository.get_document(document_id)
         pdf_path = self.settings.paths.papers_dir / f"{document_id}.pdf"
         self._remove_owned(self.settings.paths.assets_dir / document_id)
         parsed = self.parser.parse(pdf_path, document_id)
         parents, children = self.chunker.chunk(parsed.sections)
         self._associate_assets(parsed.assets, children)
+        asset_representations = self._asset_representations(
+            document, parsed.sections, parsed.assets
+        )
+        asset_embeddings = (
+            self.embedding.embed_documents(asset_representations)
+            if self.media_vector_index and asset_representations
+            else []
+        )
         self._delete_chunk_vectors_safely(document_id)
         self.lexical_index.delete_document(document_id)
         if self.media_vector_index:
             self._delete_media_vectors_safely(document_id)
-        self.vector_store.add_chunks(children, self.embedding.embed_documents([c.text for c in children]))
+        embeddings = self.embedding.embed_documents([chunk.text for chunk in children])
+        self._upsert_chunk_vectors_safely(children, embeddings, document_id, None)
         self.lexical_index.index_paper(document, parsed.sections)
         self.lexical_index.index_chunks(children)
-        for asset in parsed.assets:
-            representation = "\n".join([
-                document.title, asset.section_path, asset.label, asset.caption,
-                *asset.referenced_by_text,
-            ])
+        for asset, representation in zip(
+            parsed.assets, asset_representations, strict=True
+        ):
             self.lexical_index.index_asset(asset.asset_id, document_id, representation)
-            if self.media_vector_index:
-                self.media_vector_index.upsert(
-                    asset.asset_id, document_id, representation,
-                    self.embedding.embed_query(representation),
-                )
+        self._upsert_media_vectors_safely(
+            document_id,
+            parsed.assets,
+            asset_representations,
+            asset_embeddings,
+            None,
+        )
         updated = document.model_copy(update={"updated_at": datetime.now(UTC)})
         self.repository.replace_document_content(updated, parsed.sections, parents, children, parsed.assets)
         self._verify(document_id, len(children))

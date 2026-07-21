@@ -1,0 +1,6 @@
+[server]
+# Transformers exposes lazy optional vision modules. Streamlit's source watcher
+# introspects those modules and triggers noisy torchvision imports even though this
+# text-retrieval app does not use them.
+fileWatcherType = "none"
+runOnSave = false

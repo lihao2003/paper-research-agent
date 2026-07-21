@@ -1,7 +1,7 @@
 """Provider factories kept outside business services."""
 
 from paper_research_agent.config import Settings
-from paper_research_agent.rag.reranking import BgeReranker
+from paper_research_agent.rag.reranking import LazyBgeReranker
 
 from .fakes import FakeEmbedding, FakeLLM
 from .providers import BgeM3Embedding, OpenAICompatibleLLM
@@ -29,7 +29,7 @@ def create_embedding(settings: Settings, *, offline: bool = False):
 def create_reranker(settings: Settings, *, offline: bool = False):
     if offline or not settings.retrieval.enable_reranker:
         return None
-    return BgeReranker(
+    return LazyBgeReranker(
         settings.reranker.model,
         device=settings.reranker.device,
         batch_size=settings.reranker.batch_size,

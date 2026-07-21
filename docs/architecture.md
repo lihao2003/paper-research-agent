@@ -27,6 +27,14 @@ The original query is always retained. Rewrite is limited to three variants and 
 
 Direct QA uses retrieve/evaluate/answer/verify. Close reading uses the same recoverable bounded loop. Comparison and extension create finite plan steps; extension prompts require limitation, evidence, change, motivation, expected effect, risk, data, baseline, minimum experiment, ablation, and metrics. All routes stop at configured limits and return `partial` with errors.
 
+### LangChain tool-calling subgraph
+
+LangGraph remains the authoritative orchestration layer. Online OpenAI-compatible models are adapted through LangChain's `ChatOpenAI`; the existing `generate` and `generate_structured` service boundary is retained so answering code remains provider-neutral. Structured output first uses LangChain function calling and falls back to schema-instructed JSON for compatible endpoints without native structured output.
+
+Single-paper close reading can enter a private LangGraph message subgraph backed by LangChain `StructuredTool` definitions and `ToolNode`. The model may choose `retrieve_evidence`, `get_section`, `inspect_media`, and `retrieve_memory`. Tool definitions are created per invocation and capture the application-approved document IDs, so the model cannot expand the paper scope by changing tool arguments.
+
+The tool loop is bounded by `agent.max_tool_rounds`. Tool use is advisory rather than trusted: if the model skips retrieval, returns malformed tool calls, or the subgraph fails, the parent graph performs deterministic evidence retrieval before synthesis. Offline `FakeLLM` has no chat model and therefore keeps the original deterministic close-reading loop. Set `agent.enable_tool_calling: false` to force that behavior for an online provider.
+
 ## Evaluation
 
 The built-in offline runner covers retrieval and citation primitives. Optional RAGAS provides Faithfulness, Answer Relevancy, Context Precision/Recall and Answer Correctness when installed. Operational datasets can add routing, task success, plan completion, retries, replans, timeouts, memory precision/recall/conflicts/residue, compression token reduction/quality deltas, P50/P95 latency, embedding/rerank time, tokens, peak VRAM, index size, and delete residue.

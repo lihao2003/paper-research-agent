@@ -7,15 +7,37 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
+from typing import Annotated, TypedDict
 
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
 
 from paper_research_agent.config import AgentConfig
-from paper_research_agent.domain.models import AgentState, PlanStep, ResearchPlan, ToolCallRecord
+from paper_research_agent.domain.models import (
+    AgentState,
+    Evidence,
+    PlanStep,
+    ResearchPlan,
+    ToolCallRecord,
+)
 from paper_research_agent.errors import TransientToolError
 
 from .routing import IntentRouter
+
+
+class ToolAgentState(TypedDict):
+    """Private message state for the bounded tool-calling subgraph."""
+
+    messages: Annotated[list[BaseMessage], add_messages]
 
 
 class ResearchWorkflow:
@@ -26,6 +48,7 @@ class ResearchWorkflow:
         answer_service,
         checkpointer_path: Path,
         *,
+        tools=None,
         memory_service=None,
         context_compressor=None,
         repository=None,
@@ -35,6 +58,7 @@ class ResearchWorkflow:
         self.retriever = retriever
         self.answer_service = answer_service
         self.router = IntentRouter()
+        self.tools = tools
         self.memory_service = memory_service
         self.context_compressor = context_compressor
         self.repository = repository
@@ -56,6 +80,7 @@ class ResearchWorkflow:
         graph.add_node("evaluate", self._evaluate)
         graph.add_node("plan", self._plan)
         graph.add_node("init_react", self._init_react)
+        graph.add_node("tool_agent", self._tool_agent)
         graph.add_node("execute_step", self._execute_step)
         graph.add_node("replan", self._replan)
         graph.add_node("synthesize", self._synthesize)
@@ -66,7 +91,10 @@ class ResearchWorkflow:
         })
         graph.add_edge("clarify", END)
         graph.add_edge("plan", "execute_step")
-        graph.add_edge("init_react", "execute_step")
+        graph.add_conditional_edges("init_react", self._after_init_react, {
+            "tool_agent": "tool_agent", "execute_step": "execute_step",
+        })
+        graph.add_edge("tool_agent", "evaluate")
         graph.add_edge("replan", "execute_step")
         graph.add_edge("execute_step", "evaluate")
         graph.add_conditional_edges("retrieve", self._after_retrieve, {
@@ -213,6 +241,8 @@ class ResearchWorkflow:
         return update
 
     def _after_evaluate(self, state: AgentState) -> str:
+        if state.terminal_status in {"partial", "failed"}:
+            return "synthesize"
         if state.intent in {"multi_paper_comparison", "research_extension", "single_paper_close_reading"}:
             if state.current_step < len(state.sub_questions) and state.agent_step_count < self.config.max_agent_steps:
                 return "execute"
@@ -260,11 +290,167 @@ class ResearchWorkflow:
         return {
             "sub_questions": questions,
             "current_step": 0,
-            "tool_history": [*state.tool_history, ToolCallRecord(
-                tool_name="search_papers", arguments={"document_ids": state.target_document_ids},
-                outcome="target papers fixed by document_id",
-            )],
         }
+
+    def _after_init_react(self, state: AgentState) -> str:
+        llm = self.answer_service.llm
+        if (
+            self.config.enable_tool_calling
+            and self.tools is not None
+            and getattr(llm, "chat_model", None) is not None
+        ):
+            return "tool_agent"
+        return "execute_step"
+
+    def _tool_agent(self, state: AgentState) -> dict:
+        """Run an LLM-selected, document-scoped tool loop with deterministic fallback."""
+
+        if self._expired(state):
+            return {
+                "terminal_status": "partial",
+                "errors": [*state.errors, "Reached total_task_timeout"],
+            }
+        if state.agent_step_count >= self.config.max_agent_steps:
+            return {
+                "terminal_status": "partial",
+                "errors": [*state.errors, "Reached max_agent_steps before tool calling"],
+            }
+        history: list[ToolCallRecord] = []
+        evidence: list[Evidence] = []
+        errors = list(state.errors)
+        started = time.monotonic()
+        try:
+            scoped_tools = self.tools.for_documents(
+                state.target_document_ids, runner=self._call_tool
+            )
+            chat_model = self.answer_service.llm.chat_model
+            model_with_tools = chat_model.bind_tools(scoped_tools)
+            tool_node = ToolNode(scoped_tools, handle_tool_errors=True)
+
+            def call_model(agent_state: ToolAgentState) -> dict:
+                completed_rounds = sum(
+                    isinstance(message, AIMessage) and bool(message.tool_calls)
+                    for message in agent_state["messages"]
+                )
+                active_model = (
+                    model_with_tools
+                    if completed_rounds < self.config.max_tool_rounds
+                    else chat_model
+                )
+                return {"messages": [active_model.invoke(agent_state["messages"])]}
+
+            def after_model(agent_state: ToolAgentState) -> str:
+                last_message = agent_state["messages"][-1]
+                completed_rounds = sum(
+                    isinstance(message, AIMessage) and bool(message.tool_calls)
+                    for message in agent_state["messages"]
+                )
+                if (
+                    isinstance(last_message, AIMessage)
+                    and last_message.tool_calls
+                    and completed_rounds <= self.config.max_tool_rounds
+                ):
+                    return "tools"
+                return "end"
+
+            builder = StateGraph(ToolAgentState)
+            builder.add_node("agent", call_model)
+            builder.add_node("tools", tool_node)
+            builder.add_edge(START, "agent")
+            builder.add_conditional_edges("agent", after_model, {"tools": "tools", "end": END})
+            builder.add_edge("tools", "agent")
+            tool_graph = builder.compile()
+
+            system_prompt = (
+                "You control evidence collection for an academic close-reading task. "
+                "Use only the available tools and only the application-selected papers. "
+                "You must call retrieve_evidence at least once. Use focused follow-up "
+                "queries when the first result does not cover methods, experiments, and "
+                "limitations. Use get_section only for a named section, inspect_media only "
+                "for visual questions, and memory only as non-evidentiary context. Stop "
+                "when citation-ready evidence is sufficient; do not write the final answer."
+            )
+            result = tool_graph.invoke(
+                {
+                    "messages": [
+                        SystemMessage(content=system_prompt),
+                        HumanMessage(
+                            content=(
+                                f"Question: {state.user_query}\n"
+                                f"Selected document IDs: {state.target_document_ids}"
+                            )
+                        ),
+                    ]
+                },
+                config={"recursion_limit": self.config.max_tool_rounds * 2 + 4},
+            )
+            call_metadata: dict[str, tuple[str, dict]] = {}
+            for message in result["messages"]:
+                if isinstance(message, AIMessage):
+                    for call in message.tool_calls:
+                        call_metadata[call["id"]] = (call["name"], call["args"])
+                elif isinstance(message, ToolMessage):
+                    name, arguments = call_metadata.get(
+                        message.tool_call_id, (message.name or "unknown_tool", {})
+                    )
+                    history.append(ToolCallRecord(
+                        tool_name=name,
+                        arguments=arguments,
+                        outcome=self._tool_message_summary(message),
+                    ))
+                    artifact = message.artifact
+                    if isinstance(artifact, dict) and artifact.get("kind") == "evidence":
+                        for item in artifact.get("items", []):
+                            evidence.append(self._validate_evidence(item))
+        except Exception as exc:
+            errors.append(f"tool agent: {type(exc).__name__}: {exc}")
+
+        # Tool choice remains advisory: a model that declines or fails to call retrieval
+        # cannot bypass the graph's evidence requirement.
+        if not evidence:
+            try:
+                result = self._call_tool(
+                    self.retriever.retrieve,
+                    state.user_query,
+                    target_document_ids=state.target_document_ids,
+                )
+                evidence = self.retriever.to_evidence(result)
+                history.append(ToolCallRecord(
+                    tool_name="retrieve_evidence",
+                    arguments={
+                        "query": state.user_query,
+                        "document_ids": state.target_document_ids,
+                        "fallback": True,
+                    },
+                    outcome=f"retrieved {len(evidence)} evidence items",
+                ))
+            except Exception as exc:
+                errors.append(f"tool fallback: {type(exc).__name__}: {exc}")
+
+        elapsed_ms = (time.monotonic() - started) * 1000
+        if history:
+            history[-1].duration_ms = elapsed_ms
+        merged = {
+            item.evidence_id: item for item in [*state.retrieved_evidence, *evidence]
+        }
+        return {
+            "retrieved_evidence": list(merged.values()),
+            "current_step": len(state.sub_questions),
+            "tool_history": [*state.tool_history, *history],
+            "agent_step_count": state.agent_step_count + max(1, len(history)),
+            "errors": errors,
+        }
+
+    @staticmethod
+    def _validate_evidence(value) -> Evidence:
+        return value if isinstance(value, Evidence) else Evidence.model_validate(value)
+
+    @staticmethod
+    def _tool_message_summary(message: ToolMessage) -> str:
+        content = message.content
+        if isinstance(content, str):
+            return content[:240]
+        return str(content)[:240]
 
     def _replan(self, state: AgentState) -> dict:
         covered = {item.document_id for item in state.retrieved_evidence}
